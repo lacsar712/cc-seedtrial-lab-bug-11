@@ -79,9 +79,19 @@ def record_phenotype(body: PhenotypeIn, authorization: AuthHeader):
                VALUES (?,?,?,?,?,?)""",
             (body.plot_id, body.trait_code, body.value_num, user, now_iso(), body.note),
         )
-        miss = check_phenotype_coverage({body.trait_code})
-        _ = miss
-        write_audit(conn, user, "性状记载", body.trait_code, {"plot_id": body.plot_id, "v": body.value_num})
+        # 覆盖缺口如实入审计痕，不得把检查结果丢弃后假装齐套（读侧灯号据此显红）
+        missing = check_phenotype_coverage({body.trait_code})
+        write_audit(
+            conn,
+            user,
+            "性状记载",
+            body.trait_code,
+            {
+                "plot_id": body.plot_id,
+                "v": body.value_num,
+                "coverage_missing_after_write": missing,
+            },
+        )
         conn.commit()
     return {"id": cur.lastrowid}
 

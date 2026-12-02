@@ -11,6 +11,9 @@ MIN_CANDIDATE_ENTRIES = 1
 MIN_PHENO_ROWS_FOR_SEAL = 5
 MIN_TRAIT_KINDS_FOR_SEAL = 3
 
+# seedtrial-bugfix-11：封存门禁以全部核心性状齐套为准（甲路径，同事务核验）
+SEAL_MUTEX_PREFIX = "覆盖封存互斥"
+
 
 def assert_can_add_entry(season_status: str, existing_count: int, role: str) -> None:
     if season_status != "open":
@@ -37,6 +40,60 @@ def assert_ready_for_dus_seal(pheno_count: int, trait_kinds: int, replicate_grou
         raise HTTPException(409, "性状种类不足，禁止封存 DUS")
     if replicate_groups < MIN_REPLICATES:
         raise HTTPException(409, "有效重复不足，禁止封存 DUS")
+
+
+def variety_coverage_facts(conn, season_id: int, variety_id: int) -> dict:
+    """从落库数据汇总某品种在本季的覆盖事实（单一事实源，读写两侧共用）。"""
+    pheno_count = conn.execute(
+        """SELECT COUNT(*) c FROM phenotype_records pr
+           JOIN field_plots fp ON fp.id=pr.plot_id
+           JOIN trial_entries te ON te.id=fp.entry_id
+           WHERE fp.season_id=? AND te.variety_id=?""",
+        (season_id, variety_id),
+    ).fetchone()["c"]
+    present = {
+        r["trait_code"]
+        for r in conn.execute(
+            """SELECT DISTINCT pr.trait_code
+               FROM phenotype_records pr
+               JOIN field_plots fp ON fp.id=pr.plot_id
+               JOIN trial_entries te ON te.id=fp.entry_id
+               WHERE fp.season_id=? AND te.variety_id=?""",
+            (season_id, variety_id),
+        ).fetchall()
+    }
+    replicate_groups = conn.execute(
+        """SELECT COUNT(DISTINCT fp.replicate_no) c FROM field_plots fp
+           JOIN trial_entries te ON te.id=fp.entry_id
+           WHERE fp.season_id=? AND te.variety_id=?""",
+        (season_id, variety_id),
+    ).fetchone()["c"]
+    missing = missing_core_traits(present)
+    return {
+        "pheno_count": pheno_count,
+        "trait_kinds": len(present),
+        "replicate_groups": replicate_groups,
+        "present_traits": sorted(present),
+        "missing_traits": missing,
+        "complete": not missing,
+    }
+
+
+def assert_coverage_ready_for_seal(coverage: dict) -> None:
+    """封存同事务门禁：任一缺口即抛 409，调用方事务回滚、无新封存戳。"""
+    if coverage["pheno_count"] < MIN_PHENO_ROWS_FOR_SEAL:
+        raise HTTPException(409, "性状记载行数不足，禁止封存 DUS")
+    if coverage["missing_traits"]:
+        raise HTTPException(
+            409,
+            "核心性状未齐套，禁止封存 DUS：缺 " + "、".join(coverage["missing_traits"]),
+        )
+    if coverage["replicate_groups"] < MIN_REPLICATES:
+        raise HTTPException(409, "有效重复不足，禁止封存 DUS")
+
+
+def seal_mutex_key(dus_id: int) -> str:
+    return f"{SEAL_MUTEX_PREFIX}:{dus_id}"
 
 
 def missing_core_traits(present: set[str]) -> list[str]:

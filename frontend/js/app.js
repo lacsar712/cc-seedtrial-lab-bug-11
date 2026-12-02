@@ -45,6 +45,7 @@ createApp({
     const compareResult = ref(null);
     const matrixRows = ref([]);
     const coverageRows = ref([]);
+    const traitGaps = ref([]);
     const fieldbook = ref(null);
     const readyQueue = ref([]);
     const loginForm = ref({ username: "dispatcher", password: "seedtrial" });
@@ -217,6 +218,8 @@ createApp({
         matrixRows.value = m.rows || [];
         const cov = await api.get(`/api/reports/season/${selectedSeason.value}/coverage`);
         coverageRows.value = cov.rows || [];
+        const gaps = await api.get(`/api/reports/season/${selectedSeason.value}/trait_gaps`);
+        traitGaps.value = gaps.items || [];
         flashOk("矩阵与覆盖已刷新");
       } catch (e) { flashErr(e); }
     }
@@ -257,7 +260,7 @@ createApp({
       TABS, authed, user, tab, flash, flashErrFlag, canDispatch,
       overview, seasons, varieties, plots, traits, phenotypes, dusList, certificates,
       locks, audits, history, seasonBoard, selectedSeason, molabInfo, weatherInfo, stubMsg,
-      lockKey, compareVarietyId, compareResult, matrixRows, coverageRows, fieldbook, readyQueue,
+      lockKey, compareVarietyId, compareResult, matrixRows, coverageRows, traitGaps, fieldbook, readyQueue,
       loginForm, seasonForm, phenoForm, dusForm, certForm,
       doLogin, logout, refreshAll, loadPlots, loadPheno, loadSeasonBoard, formatMap, formatMeans,
       createSeason, closeSeason, savePheno, saveDus, sealDus, draftCert, postFormalCert, promoteCert,

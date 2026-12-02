@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
@@ -10,7 +11,7 @@ from auth import AuthHeader, require_dispatcher, require_user
 from db import connect, now_iso, write_audit, write_history
 from models import DUS_PILLARS, score_ok
 from i18n_labels import decorate_dus_item
-from season_rules import assert_ready_for_dus_seal
+from season_rules import assert_coverage_ready_for_seal, seal_mutex_key, variety_coverage_facts
 
 router = APIRouter(tags=["dus"])
 
@@ -103,44 +104,81 @@ def upsert_review(body: DusIn, authorization: AuthHeader):
 
 @router.post("/api/dus/{dus_id}/seal")
 def seal_dus(dus_id: int, authorization: AuthHeader):
+    """正式封存（甲路径）：覆盖齐套核验与封存戳在同一事务。
+
+    覆盖未齐 -> 409 且事务回滚，dus_reviews 无新封存戳；
+    并发两路抢同一「覆盖封存互斥」键，败者只留争用审计痕，不落封存戳。
+    """
     user = require_dispatcher(authorization)
+    mutex_key = seal_mutex_key(dus_id)
     with connect() as conn:
-        row = conn.execute("SELECT * FROM dus_reviews WHERE id=?", (dus_id,)).fetchone()
-        if not row:
-            raise HTTPException(404, "DUS 审查不存在")
-        if row["status"] == "sealed":
-            raise HTTPException(409, "DUS 已封存")
-        if row["status"] == "rejected":
-            raise HTTPException(409, "未通过审查不可封存")
-        for p in DUS_PILLARS:
-            if not score_ok(p, float(row[p])):
-                raise HTTPException(409, f"DUS 柱 {p} 未达标")
-        n = conn.execute(
-            """SELECT COUNT(*) c FROM phenotype_records pr
-               JOIN field_plots fp ON fp.id=pr.plot_id
-               JOIN trial_entries te ON te.id=fp.entry_id
-               WHERE fp.season_id=? AND te.variety_id=?""",
-            (row["season_id"], row["variety_id"]),
-        ).fetchone()["c"]
-        kinds = conn.execute(
-            """SELECT COUNT(DISTINCT pr.trait_code) c FROM phenotype_records pr
-               JOIN field_plots fp ON fp.id=pr.plot_id
-               JOIN trial_entries te ON te.id=fp.entry_id
-               WHERE fp.season_id=? AND te.variety_id=?""",
-            (row["season_id"], row["variety_id"]),
-        ).fetchone()["c"]
-        reps = conn.execute(
-            """SELECT COUNT(DISTINCT fp.replicate_no) c FROM field_plots fp
-               JOIN trial_entries te ON te.id=fp.entry_id
-               WHERE fp.season_id=? AND te.variety_id=?""",
-            (row["season_id"], row["variety_id"]),
-        ).fetchone()["c"]
-        _ = (n, kinds, reps)
-        conn.execute(
-            """UPDATE dus_reviews SET status='sealed', sealed_at=?, sealed_by=? WHERE id=?""",
-            (now_iso(), user, dus_id),
-        )
-        write_history(conn, "dus_reviews", dus_id, "status", row["status"], "sealed", user)
-        write_audit(conn, user, "封存DUS", f"dus:{dus_id}", {})
-        conn.commit()
+        try:
+            # 先把写事务提起来：并发请求在同一连接级写锁上排队，避免双封
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM dus_reviews WHERE id=?", (dus_id,)
+            ).fetchone()
+            if not row:
+                raise HTTPException(404, "DUS 审查不存在")
+            if row["status"] == "rejected":
+                raise HTTPException(409, "未通过审查不可封存")
+
+            # 覆盖核验先于互斥占位：覆盖不足直接回滚，绝不落下互斥键
+            coverage = variety_coverage_facts(conn, row["season_id"], row["variety_id"])
+            assert_coverage_ready_for_seal(coverage)
+
+            # 互斥占位前置到「已封存」判断之前：并发两路同键，败者在此只留
+            # 争用审计痕，不会继续走到封存戳，也不会留下「封存DUS」成功痕
+            try:
+                conn.execute(
+                    """INSERT INTO row_locks(lock_key,holder,acquired_at,ttl_seconds)
+                       VALUES (?,?,?,?)""",
+                    (mutex_key, user, now_iso(), 300),
+                )
+            except sqlite3.IntegrityError:
+                holder = conn.execute(
+                    "SELECT holder FROM row_locks WHERE lock_key=?", (mutex_key,)
+                ).fetchone()
+                holder_name = holder["holder"] if holder else "unknown"
+                write_audit(
+                    conn,
+                    user,
+                    "覆盖封存争用",
+                    mutex_key,
+                    {"winner": holder_name, "dus_id": dus_id},
+                )
+                # 争用痕独立提交后直接返回，避免被外层回滚带走
+                conn.commit()
+                raise HTTPException(409, "覆盖封存互斥键已被占用，封存失败")
+
+            if row["status"] == "sealed":
+                raise HTTPException(409, "DUS 已封存")
+            for p in DUS_PILLARS:
+                if not score_ok(p, float(row[p])):
+                    raise HTTPException(409, f"DUS 柱 {p} 未达标")
+
+            conn.execute(
+                """UPDATE dus_reviews SET status='sealed', sealed_at=?, sealed_by=? WHERE id=?""",
+                (now_iso(), user, dus_id),
+            )
+            write_history(conn, "dus_reviews", dus_id, "status", row["status"], "sealed", user)
+            write_audit(
+                conn,
+                user,
+                "封存DUS",
+                f"dus:{dus_id}",
+                {
+                    "pheno_rows": coverage["pheno_count"],
+                    "trait_kinds": coverage["trait_kinds"],
+                    "replicate_groups": coverage["replicate_groups"],
+                    "missing_traits": coverage["missing_traits"],
+                },
+            )
+            conn.commit()
+        except HTTPException:
+            conn.rollback()
+            raise
+        except Exception:
+            conn.rollback()
+            raise
     return {"id": dus_id, "status": "sealed"}

@@ -22,6 +22,25 @@ export const dusView = `
     </div>
     <p class="hint">审查中可改分；已封存应拒改。封存按钮只对审查中且三柱可读的行亮起。</p>
   </div>
+  <div class="panel">
+    <h3>核心性状覆盖口径（封存前置）</h3>
+    <p class="muted">数据取自服务端 trait_gaps 落库事实；缺口一律显红，覆盖未齐时封存会被服务端驳回。</p>
+    <table class="data-table stripe" v-if="traitGaps && traitGaps.length">
+      <thead><tr><th>品种</th><th>覆盖状态</th><th>缺失性状</th></tr></thead>
+      <tbody>
+        <tr v-for="g in traitGaps" :key="g.variety_id">
+          <td>{{ g.variety_name }} <span class="muted">{{ g.variety_code }}</span></td>
+          <td>
+            <span class="pill" :class="g.complete ? 'ok' : 'bad'">
+              {{ g.complete ? '核心性状齐套' : '覆盖未齐' }}
+            </span>
+          </td>
+          <td :class="g.complete ? 'muted' : ''">{{ g.gap_label }}</td>
+        </tr>
+      </tbody>
+    </table>
+    <p class="hint" v-else>当前试验季暂无覆盖口径数据，可在「对照差异」页点刷新矩阵加载。</p>
+  </div>
   <table class="data-table stripe">
     <thead><tr><th>季</th><th>品种</th><th>特异</th><th>一致</th><th>稳定</th><th>状态</th><th></th></tr></thead>
     <tbody>

@@ -7,6 +7,7 @@ from auth import AuthHeader, require_user
 from db import connect
 from models import TRAIT_CODES
 from policies import check_phenotype_coverage, dus_pillar_labels
+from season_rules import variety_coverage_facts
 
 router = APIRouter(tags=["report"])
 
@@ -134,9 +135,12 @@ def _gap_label(missing: list[str]) -> str:
 
 @router.get("/api/reports/season/{season_id}/trait_gaps")
 def trait_gaps(season_id: int, authorization: AuthHeader):
-    """按入试品种列出核心性状缺口，供田间本册与 DUS 页对照。"""
+    """按入试品种列出核心性状缺口，供田间本册与 DUS 页对照。
+
+    读侧只如实呈现落库事实：缺口一律显红，禁止映成齐套假绿。
+    覆盖事实与封存门禁共用 season_rules.variety_coverage_facts，避免两套口径。
+    """
     require_user(authorization)
-    core = ("plant_height", "ear_length", "grain_color", "disease_score")
     with connect() as conn:
         season = conn.execute(
             "SELECT id, code, status FROM trial_seasons WHERE id=?", (season_id,)
@@ -151,15 +155,8 @@ def trait_gaps(season_id: int, authorization: AuthHeader):
         ).fetchall()
         gaps = []
         for v in varieties:
-            present = {
-                r["trait_code"]
-                for r in conn.execute(
-                    """SELECT DISTINCT trait_code FROM phenotype_records
-                       WHERE season_id=? AND variety_id=?""",
-                    (season_id, v["id"]),
-                ).fetchall()
-            }
-            missing = [c for c in core if c not in present]
+            facts = variety_coverage_facts(conn, season_id, v["id"])
+            missing = facts["missing_traits"]
             gaps.append(
                 {
                     "variety_id": v["id"],
@@ -173,7 +170,7 @@ def trait_gaps(season_id: int, authorization: AuthHeader):
     incomplete = [g for g in gaps if not g["complete"]]
     return {
         "season": dict(season),
-        "core_traits": list(core),
+        "core_traits": list(TRAIT_CODES),
         "items": gaps,
         "incomplete_count": len(incomplete),
     }
